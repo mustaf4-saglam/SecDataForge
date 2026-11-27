@@ -204,12 +204,14 @@ def test_progress_flags_existing_translation_not_as_new():
         run_enrichment(db, _GoodLLM(), provider_name="good", limit=5, on_progress=seen1.append)
         assert seen1[0]["translated"] is True
         assert seen1[0]["had_translation_before"] is False
-        # İkinci çalıştırma: metin zaten var, yeni çeviri YOK
+        # İkinci çalıştırma: tamamlanmış kayıt tekrar API çağrısı yapmaz.
         seen2 = []
-        run_enrichment(db, _GoodLLM(), provider_name="good", limit=5, on_progress=seen2.append)
+        stats = run_enrichment(
+            db, _GoodLLM(), provider_name="good", limit=5, on_progress=seen2.append
+        )
         db.close()
-        assert seen2[0]["translated"] is False
-        assert seen2[0]["had_translation_before"] is True
+        assert stats == {"processed": 0, "enriched": 0, "qa_count": 0}
+        assert seen2 == []
 
 
 def test_progress_callback_optional_behavior_unchanged():

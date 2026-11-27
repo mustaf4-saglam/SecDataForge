@@ -164,16 +164,55 @@ class Database:
         cols = {row[1] for row in self.conn.execute("PRAGMA table_info(source_runs)").fetchall()}
         if "next_cursor" not in cols:
             self.conn.execute("ALTER TABLE source_runs ADD COLUMN next_cursor TEXT")
+        if "records_updated" not in cols:
+            self.conn.execute(
+                "ALTER TABLE source_runs ADD COLUMN records_updated INTEGER NOT NULL DEFAULT 0"
+            )
+        cols = {row[1] for row in self.conn.execute("PRAGMA table_info(security_advisories)")}
+        if "llm_review_required" not in cols:
+            self.conn.execute(
+                "ALTER TABLE security_advisories ADD COLUMN llm_review_required INTEGER NOT NULL DEFAULT 0"
+            )
+            # Eski çeviriler için insan onayı kanıtı yoktur; güvenli tarafta kal.
+            self.conn.execute("""
+                UPDATE security_advisories SET llm_review_required = 1,
+                    quality_status = CASE WHEN quality_status = 'rejected' THEN 'rejected' ELSE 'review' END
+                WHERE COALESCE(description_tr, '') != '' OR COALESCE(remediation_tr, '') != ''
+            """)
+        if "enrichment_tasks" not in cols:
+            self.conn.execute(
+                "ALTER TABLE security_advisories ADD COLUMN enrichment_tasks TEXT NOT NULL DEFAULT '[]'"
+            )
+        if "enriched_at" not in cols:
+            self.conn.execute("ALTER TABLE security_advisories ADD COLUMN enriched_at TEXT")
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS raw_record_versions (
+                source TEXT NOT NULL, source_id TEXT NOT NULL, raw_hash TEXT NOT NULL,
+                fetched_at TEXT NOT NULL, raw_payload TEXT NOT NULL,
+                PRIMARY KEY (source, source_id, raw_hash)
+            )
+        """)
+        self.conn.execute("""
+            INSERT OR IGNORE INTO raw_record_versions
+            SELECT source, source_id, COALESCE(raw_hash, raw_id), fetched_at, raw_payload
+            FROM raw_records
+        """)
 
     # ------------------------------------------------------------------ raw
     def insert_raw_record(self, record: RawRecord) -> bool:
-        """Ham kaydı ekler. Zaten varsa False döner (idempotent)."""
+        """Son ham yanıtı günceller; önceki sürümler ayrı arşivde korunur."""
         try:
             self.conn.execute(
                 """
-                INSERT OR IGNORE INTO raw_records
+                INSERT INTO raw_records
                 (raw_id, source, source_id, fetched_at, http_status, raw_payload, etag, raw_hash)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(source, source_id) DO UPDATE SET
+                    fetched_at = excluded.fetched_at, http_status = excluded.http_status,
+                    raw_payload = excluded.raw_payload, etag = excluded.etag,
+                    raw_hash = excluded.raw_hash
+                WHERE raw_records.raw_payload != excluded.raw_payload
+                    OR raw_records.raw_hash IS NOT excluded.raw_hash
                 """,
                 (
                     record.raw_id,
@@ -186,8 +225,19 @@ class Database:
                     record.raw_hash,
                 ),
             )
+            changed = self.conn.execute("SELECT changes()").fetchone()[0] > 0
+            self.conn.execute(
+                "INSERT OR IGNORE INTO raw_record_versions VALUES (?, ?, ?, ?, ?)",
+                (
+                    record.source,
+                    record.source_id,
+                    record.raw_hash or record.raw_id,
+                    _iso(record.fetched_at),
+                    _json_dump(record.raw_payload),
+                ),
+            )
             self.conn.commit()
-            return self.conn.execute("SELECT changes()").fetchone()[0] > 0
+            return changed
         except sqlite3.IntegrityError:
             return False
 
@@ -208,8 +258,9 @@ class Database:
                 (record_id, source, source_id, source_url, license, license_status,
                  collected_at, published_at, modified_at, title, description_original,
                  description_tr, cve_ids, cwe_ids, affected_packages, severity,
-                 reference_urls, remediation_tr, raw_hash, quality_status, quality_issues)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  reference_urls, remediation_tr, raw_hash, quality_status, quality_issues,
+                  llm_review_required, enrichment_tasks, enriched_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     advisory.record_id,
@@ -235,6 +286,9 @@ class Database:
                     if isinstance(advisory.quality_status, QualityStatus)
                     else str(advisory.quality_status),
                     _json_dump(advisory.quality_issues),
+                    int(advisory.llm_review_required),
+                    _json_dump(advisory.enrichment_tasks),
+                    _iso(advisory.enriched_at),
                 ),
             )
             self.conn.commit()
@@ -249,12 +303,46 @@ class Database:
         )
         return cur.fetchone() is not None
 
+    def update_source_advisory(self, advisory: SecurityAdvisory) -> None:
+        """Kaynak değiştiğinde eski türetilmiş içerik ve onayları geçersiz kılar."""
+        values = advisory.model_dump(mode="json")
+        values.pop("record_id")
+        values["reference_urls"] = values.pop("references")
+        for field in (
+            "cve_ids",
+            "cwe_ids",
+            "affected_packages",
+            "reference_urls",
+            "quality_issues",
+            "enrichment_tasks",
+        ):
+            values[field] = _json_dump(values[field])
+        values["llm_review_required"] = int(advisory.llm_review_required)
+        with self.conn:
+            self.conn.execute(
+                f"UPDATE security_advisories SET {', '.join(f'{key} = ?' for key in values)} WHERE record_id = ?",
+                [*values.values(), advisory.record_id],
+            )
+            self.conn.execute(
+                """
+                UPDATE qa_pairs SET validation_status = 'pending', needs_human_review = 1
+                WHERE EXISTS (SELECT 1 FROM json_each(qa_pairs.source_record_ids) WHERE value = ?)
+            """,
+                (advisory.record_id,),
+            )
+
     def get_advisory_by_source_id(self, source: str, source_id: str) -> SecurityAdvisory | None:
         cur = self.conn.execute(
             "SELECT * FROM security_advisories WHERE source = ? AND source_id = ? LIMIT 1",
             (source, source_id),
         )
         row = cur.fetchone()
+        return self._row_to_advisory(row) if row else None
+
+    def get_advisory(self, record_id: str) -> SecurityAdvisory | None:
+        row = self.conn.execute(
+            "SELECT * FROM security_advisories WHERE record_id = ?", (record_id,)
+        ).fetchone()
         return self._row_to_advisory(row) if row else None
 
     def list_advisories(
@@ -278,6 +366,20 @@ class Database:
             params.extend([limit, offset])
         cur = self.conn.execute(query, params)
         return [self._row_to_advisory(row) for row in cur.fetchall()]
+
+    def list_enrichment_candidates(
+        self, limit: int, quality_status: str | None = None, force: bool = False
+    ) -> list[SecurityAdvisory]:
+        query = "SELECT * FROM security_advisories WHERE quality_status != 'rejected'"
+        params: list[Any] = []
+        if quality_status:
+            query += " AND quality_status = ?"
+            params.append(quality_status)
+        if not force:
+            query += " AND enriched_at IS NULL"
+        query += " ORDER BY collected_at ASC, record_id ASC LIMIT ?"
+        params.append(limit)
+        return [self._row_to_advisory(row) for row in self.conn.execute(query, params)]
 
     def update_quality_status(
         self, record_id: str, status: QualityStatus, issues: list[str] | None = None
@@ -311,8 +413,15 @@ class Database:
         remediation_tr: str | None = None,
         quality_status: QualityStatus | None = None,
         quality_issues: list[str] | None = None,
+        llm_review_required: bool | None = None,
+        enrichment_tasks: list[str] | None = None,
+        enriched_at: datetime | None = None,
     ) -> None:
         """LLM zenginleştirme çıktılarını (Türkçe metinler) kalıcı hale getirir."""
+        if description_tr or remediation_tr:
+            llm_review_required = True
+            if quality_status != QualityStatus.rejected:
+                quality_status = QualityStatus.review
         sets: list[str] = []
         params: list[Any] = []
         if description_tr is not None:
@@ -327,6 +436,17 @@ class Database:
         if quality_issues is not None:
             sets.append("quality_issues = ?")
             params.append(_json_dump(quality_issues))
+        if llm_review_required is not None:
+            sets.append("llm_review_required = ?")
+            params.append(int(llm_review_required))
+        if enrichment_tasks is not None:
+            sets.append("enrichment_tasks = ?")
+            params.append(_json_dump(enrichment_tasks))
+            if enriched_at is None:
+                sets.append("enriched_at = NULL")
+        if enriched_at is not None:
+            sets.append("enriched_at = ?")
+            params.append(_iso(enriched_at))
         if not sets:
             return
         params.append(record_id)
@@ -349,6 +469,17 @@ class Database:
         return cur.fetchone()["c"]
 
     # ----------------------------------------------------------------- qa
+    def get_qa_pair(self, qa_id: str) -> QAPair | None:
+        row = self.conn.execute("SELECT * FROM qa_pairs WHERE qa_id = ?", (qa_id,)).fetchone()
+        return self._row_to_qa(row) if row else None
+
+    def update_qa_review(self, qa_id: str, approved: bool) -> None:
+        with self.conn:
+            self.conn.execute(
+                "UPDATE qa_pairs SET validation_status = ?, needs_human_review = 0 WHERE qa_id = ?",
+                ("approved" if approved else "rejected", qa_id),
+            )
+
     def insert_qa_pair(self, qa: QAPair) -> bool:
         try:
             self.conn.execute(
@@ -411,8 +542,8 @@ class Database:
             """
             INSERT OR REPLACE INTO source_runs
             (run_id, source, status, started_at, completed_at, records_fetched,
-             records_inserted, duplicates, errors, error_message, next_cursor)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              records_inserted, duplicates, errors, error_message, next_cursor, records_updated)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 run.run_id,
@@ -426,6 +557,7 @@ class Database:
                 run.errors,
                 run.error_message,
                 run.next_cursor,
+                run.records_updated,
             ),
         )
         self.conn.commit()
@@ -446,6 +578,7 @@ class Database:
             completed_at=_parse_iso(row["completed_at"]),
             records_fetched=row["records_fetched"],
             records_inserted=row["records_inserted"],
+            records_updated=row["records_updated"],
             duplicates=row["duplicates"],
             errors=row["errors"],
             error_message=row["error_message"],
@@ -465,6 +598,7 @@ class Database:
                 completed_at=_parse_iso(row["completed_at"]),
                 records_fetched=row["records_fetched"],
                 records_inserted=row["records_inserted"],
+                records_updated=row["records_updated"],
                 duplicates=row["duplicates"],
                 errors=row["errors"],
                 error_message=row["error_message"],
@@ -547,6 +681,9 @@ class Database:
             if row["quality_status"]
             else QualityStatus.pending,
             quality_issues=_json_load(row["quality_issues"]),
+            llm_review_required=bool(row["llm_review_required"]),
+            enrichment_tasks=_json_load(row["enrichment_tasks"]) or [],
+            enriched_at=_parse_iso(row["enriched_at"]),
         )
 
     def _row_to_qa(self, row: sqlite3.Row) -> QAPair:

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import urllib.parse
 from datetime import datetime, timezone
 from typing import Any
@@ -45,6 +44,8 @@ class GitHubAdvisoriesConnector(BaseConnector):
         params: dict[str, Any] = {
             "per_page": min(100, limit),
             "type": "reviewed",
+            "sort": "updated",
+            "direction": "desc",
         }
         if after_cursor is not None:
             # Cursor (after) varsa sayfa numarası yerine after kullanılır
@@ -181,11 +182,7 @@ class GitHubAdvisoriesConnector(BaseConnector):
         API'ye tekrar gönderirken httpx tekrar encode eder; bu yüzden
         önce decode edip **ham cursor** döndürürüz.
         """
-        link = response.headers.get("Link", "")
-        if 'rel="next"' not in link:
+        link = response.links.get("next", {}).get("url")
+        if not link:
             return None
-        m = re.search(r"after=([^&>]+)", link)
-        if m:
-            # URL-decode: httpx query param'a koyduğunda tekrar encode edecek
-            return urllib.parse.unquote(m.group(1))
-        return None
+        return urllib.parse.parse_qs(urllib.parse.urlparse(link).query).get("after", [None])[0]

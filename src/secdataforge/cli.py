@@ -11,17 +11,21 @@ Komutlar:
 
 from __future__ import annotations
 
+import shlex
+import subprocess
+import sys
 from pathlib import Path
 
+import click
 import typer
 from rich.console import Console
 from rich.table import Table
 
-from .config import settings
+from .config import BASE_DIR, settings
 from .database import Database
-from .exporters import export_csv, export_jsonl, export_qa_csv, export_qa_jsonl
+from .exporters import export_csv, export_jsonl, export_qa_csv, export_qa_jsonl, safe_export_path
 from .pipeline import Pipeline, format_progress_line, run_enrichment, run_pipeline
-from .quality import generate_quality_report
+from .quality import generate_quality_report, review_advisory, review_qa
 from .sources.github_advisories import GitHubAdvisoriesConnector
 from .sources.osv import OSVConnector
 
@@ -29,19 +33,122 @@ app = typer.Typer(
     name="secdataforge",
     help="SecDataForge: açık kaynak siber güvenlik veri seti üretim aracı.",
     rich_markup_mode="rich",
+    invoke_without_command=True,
 )
 console = Console()
+
+
+@app.callback()
+def start(ctx: typer.Context) -> None:
+    """Komutsuz açılış terminal menüsünü gösterir; GUI kendiliğinden açılmaz."""
+    if ctx.invoked_subcommand is None:
+        if sys.stdin.isatty():
+            menu()
+        else:
+            console.print(ctx.get_help())
+
+
+@app.command()
+def menu() -> None:
+    """Etkileşimli terminal menüsünü açar."""
+    actions = {
+        "1": ["sources"],
+        "2": ["report"],
+        "4": ["--help"],
+        "5": ["gui"],
+    }
+    while True:
+        console.print("\n[bold cyan]SecDataForge — Terminal Menüsü[/bold cyan]")
+        console.print(
+            "1  Kaynakları göster\n"
+            "2  Veri kalitesi raporu\n"
+            "3  Komut çalıştır (toplama, zenginleştirme, dışa aktarım...)\n"
+            "4  Komut yardımı\n"
+            "5  Grafik arayüzüne geç (Ctrl+C ile terminale dön)\n"
+            "0  Çıkış"
+        )
+        try:
+            choice = typer.prompt("Seçiminiz", default="0").strip()
+            if choice == "0":
+                return
+            if choice == "3":
+                console.print(
+                    "Örnek: collect github --limit 50 | enrich --llm --limit 10 | "
+                    "export --qa | validate",
+                    markup=False,
+                )
+                args = shlex.split(typer.prompt("Komut (secdataforge yazmadan)"))
+                if not args:
+                    continue
+                if args[0] == "secdataforge":
+                    args = args[1:]
+                if not args or args[0] == "menu":
+                    console.print("Zaten terminal menüsündesiniz.")
+                    continue
+            elif choice in actions:
+                args = actions[choice]
+            else:
+                console.print("Geçersiz seçim. 0–5 arasında bir değer girin.", style="yellow")
+                continue
+            # Kabuk çalıştırılmaz; bütün seçenekler mevcut CLI üzerinden doğrulanır.
+            app(args=args, prog_name="secdataforge", standalone_mode=False)
+        except (typer.Abort, KeyboardInterrupt):
+            console.print("\nTerminal menüsü kapatıldı.")
+            return
+        except click.ClickException as exc:
+            console.print(exc.format_message(), style="red", markup=False)
+        except (typer.Exit, ValueError) as exc:
+            if isinstance(exc, ValueError):
+                console.print(str(exc), style="red", markup=False)
+
+
+@app.command()
+def gui(
+    port: int = typer.Option(8501, "--port", min=1, max=65535, help="Yerel panel portu."),
+) -> None:
+    """İstek üzerine grafik arayüzünü açar; Ctrl+C ile durdurulur."""
+    dashboard = BASE_DIR / "app" / "dashboard.py"
+    if not dashboard.is_file():
+        console.print("Panel dosyası bulunamadı: " + str(dashboard), style="red", markup=False)
+        raise typer.Exit(1)
+    console.print(f"Grafik arayüzü: http://127.0.0.1:{port} — durdurmak için Ctrl+C")
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "streamlit",
+                "run",
+                str(dashboard),
+                "--server.address",
+                "127.0.0.1",
+                "--server.port",
+                str(port),
+                "--server.headless",
+                "false",
+                "--browser.gatherUsageStats",
+                "false",
+            ],
+            cwd=BASE_DIR,
+            check=False,
+        )
+    except KeyboardInterrupt:
+        console.print("\nGrafik arayüzü durduruldu.")
+        return
+    if result.returncode:
+        raise typer.Exit(1)
 
 
 def _db() -> Database:
     return Database(settings.db_path)
 
 
-def _connectors() -> dict[str, object]:
+def _connectors(osv_filters: dict | None = None) -> dict[str, object]:
     """Yapılandırılan (etkin) bağlayıcıları döndürür."""
     connectors: dict[str, object] = {}
     github = GitHubAdvisoriesConnector()
     osv = OSVConnector()
+    osv.config.filters = osv_filters or {}
     connectors["github"] = github
     connectors["osv"] = osv
     return connectors
@@ -78,9 +185,13 @@ def sources() -> None:
 @app.command()
 def collect(
     source: str = typer.Argument("all", help="Kaynak adı: github, osv veya 'all'."),
-    limit: int = typer.Option(None, "--limit", "-l", help="Kaynak başına maksimum kayıt sayısı."),
+    limit: int = typer.Option(
+        None, "--limit", "-l", min=1, help="Kaynak başına maksimum kayıt sayısı."
+    ),
     resume: bool = typer.Option(
-        False, "--resume", help="Son imleçten devam et (varsayılan davranış)."
+        False,
+        "--resume",
+        help="Geçmiş toplamayı kaydedilen imleçten sürdür (yeni kayıt kontrolü değildir).",
     ),
     full_history: bool = typer.Option(
         False, "--full-history", help="İmleci yok say, baştan başla (tüm geçmişi çek)."
@@ -88,15 +199,25 @@ def collect(
     since: str = typer.Option(
         None, "--since", help="Bu tarihten (YYYY-MM-DD) sonrası kayıtları al (client-side filtre)."
     ),
+    cve: list[str] = typer.Option(None, "--cve", help="OSV kimliği; birden fazla verilebilir."),
+    ghsa: list[str] = typer.Option(
+        None, "--ghsa", help="OSV GHSA kimliği; birden fazla verilebilir."
+    ),
+    package: str = typer.Option(None, "--package", help="OSV paket adı."),
+    ecosystem: str = typer.Option(None, "--ecosystem", help="OSV ekosistemi (ör. PyPI)."),
+    version: str = typer.Option(None, "--version", help="OSV paket sürümü (isteğe bağlı)."),
 ) -> None:
     """Veri toplama hattını çalıştırır. Bir kaynak hata verirse diğerleri durmaz.
 
-    Varsayılan: --resume ile son imleçten devam eder (sadece yenileri).
+    Varsayılan: en son güncellenen kayıtlardan başlar (limit ile sınırlıdır).
+    --resume: eski toplamanın sayfalamasını sürdürür; yeni kayıt kontrolü değildir.
     --full-history: İmleci yok say, en yeniden başlayarak geriye doğru tüm geçmişi çeker.
     --since: YYYY-MM-DD formatında tarih; bu tarihten eski kayıtlar atlanır (client-side).
     """
     limit = limit or settings.default_record_limit
-    all_connectors = _connectors()
+    all_connectors = _connectors(
+        {"cves": cve, "ghsas": ghsa, "package": package, "ecosystem": ecosystem, "version": version}
+    )
 
     if source == "all":
         chosen = all_connectors
@@ -124,6 +245,7 @@ def collect(
     table.add_column("Durum", style="green")
     table.add_column("Çekilen", justify="right")
     table.add_column("Eklenen", justify="right")
+    table.add_column("Güncellenen", justify="right")
     table.add_column("Tekrarlı", justify="right")
     table.add_column("Hata", justify="right")
 
@@ -133,6 +255,7 @@ def collect(
             res.status.value,
             str(res.fetched),
             str(res.inserted),
+            str(res.updated),
             str(res.duplicates),
             str(res.errors),
         )
@@ -140,6 +263,8 @@ def collect(
             console.print(f"  [yellow]![/yellow] {name}: {msg}")
 
     console.print(table)
+    if any(res.errors for res in results.values()):
+        raise typer.Exit(code=1)
 
 
 @app.command()
@@ -153,7 +278,7 @@ def validate() -> None:
     db = _db()
     connectors = _connectors()
     try:
-        advisories = db.list_advisories(limit=100000)
+        advisories = db.list_advisories()
         updated = 0
         from .schemas import QualityStatus
 
@@ -191,12 +316,15 @@ def enrich(
         help="LLM zenginleştirmesini etkinleştir (sağlayıcı yapılandırılmış olmalı).",
     ),
     provider: str = typer.Option(
-        "ollama",
+        settings.llm_provider,
         "--provider",
         help="LLM sağlayıcısı: ollama, openai_compatible, gemini, claude, huggingface veya evren.",
     ),
     model: str = typer.Option(None, "--model", help="Kullanılacak model adı."),
-    limit: int = typer.Option(50, "--limit", "-l", help="İşlenecek maksimum kayıt sayısı."),
+    limit: int = typer.Option(50, "--limit", "-l", min=1, help="İşlenecek maksimum kayıt sayısı."),
+    force: bool = typer.Option(
+        False, "--force", help="Tamamlanmış kayıtları da yeniden üret (API maliyeti oluşturur)."
+    ),
     verbose: bool = typer.Option(
         False,
         "--verbose",
@@ -251,6 +379,7 @@ def enrich(
         raise typer.Exit(code=1) from exc
 
     if not provider_inst.is_available():
+        provider_inst.close()
         console.print(
             f"[red]LLM sağlayıcısı ({provider}, model: {provider_inst.model}) "
             f"şu anda erişilebilir değil.[/red] Model/API anahtarı/base_url "
@@ -269,16 +398,17 @@ def enrich(
 
         def _on_progress(info: dict) -> None:
             # Satır model metni içerebilir ([] karakterleri) — markup YOK.
-            style = "red" if info["errors"] else "green"
-            console.print(format_progress_line(info), style=style, markup=False)
+            if verbose or info["errors"]:
+                style = "red" if info["errors"] else "green"
+                console.print(format_progress_line(info), style=style, markup=False)
 
         stats = run_enrichment(
             db,
             provider_inst,
             provider_name=provider,
             limit=limit,
-            quality_status="review",
-            on_progress=_on_progress if verbose else None,
+            force=force,
+            on_progress=_on_progress,
             workers=workers,
         )
         console.print(
@@ -444,6 +574,36 @@ def evren_test(
 
 
 @app.command()
+def review(
+    record_id: str = typer.Argument(..., help="İncelenen kaynak kaydının record_id değeri."),
+    approve: bool = typer.Option(..., "--approve/--reject", help="Açık insan incelemesi kararı."),
+) -> None:
+    """Kaynak içeriğini açıkça onayla veya reddet; validate yerine geçmez."""
+    with _db() as db:
+        try:
+            review_advisory(db, record_id, approved=approve)
+        except ValueError as exc:
+            console.print(str(exc), style="red", markup=False)
+            raise typer.Exit(1) from exc
+    console.print("İnceleme kararı kaydedildi.")
+
+
+@app.command("review-qa")
+def review_qa_command(
+    qa_id: str = typer.Argument(...),
+    approve: bool = typer.Option(..., "--approve/--reject", help="Açık insan incelemesi kararı."),
+) -> None:
+    """Soru-cevap çiftini açık insan incelemesiyle onayla veya reddet."""
+    with _db() as db:
+        try:
+            review_qa(db, qa_id, approved=approve)
+        except ValueError as exc:
+            console.print(str(exc), style="red", markup=False)
+            raise typer.Exit(1) from exc
+    console.print("QA inceleme kararı kaydedildi.")
+
+
+@app.command()
 def export(
     format: str = typer.Option(
         "both", "--format", "-f", help="Çıktı biçimi: jsonl, csv veya both."
@@ -459,9 +619,14 @@ def export(
         help="AI soru-cevap çiftlerini de dışa aktar (secdataforge_qa.jsonl/.csv).",
     ),
     qa_status: str = typer.Option(
-        "all",
+        "approved",
         "--qa-status",
         help="QA filtresi: pending, approved, rejected veya all.",
+    ),
+    unsafe_qa: bool = typer.Option(
+        False,
+        "--unsafe-qa",
+        help="Yalnız yerel inceleme için: QA onay/lisans korumalarını kaldırır; eğitimde kullanmayın.",
     ),
     prefix: str = typer.Option(
         "secdataforge",
@@ -488,6 +653,21 @@ def export(
         raise typer.Exit(code=1)
 
     output = Path(output)
+    try:
+        paths = {ext: safe_export_path(output, prefix, ext) for ext in ("jsonl", "csv")}
+        qa_paths = (
+            {ext: safe_export_path(output, f"{prefix}_qa", ext) for ext in ("jsonl", "csv")}
+            if qa
+            else {}
+        )
+    except ValueError as exc:
+        console.print(str(exc), style="red", markup=False)
+        raise typer.Exit(1) from exc
+    if unsafe_qa:
+        console.print(
+            "UYARI: Güvensiz QA çıktısı yalnız inceleme içindir; eğitim/dağıtım için kullanmayın.",
+            style="yellow",
+        )
     output.mkdir(parents=True, exist_ok=True)
     db = _db()
     try:
@@ -496,11 +676,9 @@ def export(
         count_csv = 0
         base = prefix
         if format in ("jsonl", "both"):
-            count_jsonl = export_jsonl(
-                db, output / f"{base}.jsonl", source=source, quality_status=qs
-            )
+            count_jsonl = export_jsonl(db, paths["jsonl"], source=source, quality_status=qs)
         if format in ("csv", "both"):
-            count_csv = export_csv(db, output / f"{base}.csv", source=source, quality_status=qs)
+            count_csv = export_csv(db, paths["csv"], source=source, quality_status=qs)
         console.print(
             f"[green]Dışa aktarım tamamlandı.[/green] JSONL: {count_jsonl}, CSV: {count_csv} kayıt. Dosya: {base}.jsonl/.csv"
         )
@@ -511,10 +689,12 @@ def export(
             qa_csv = 0
             if format in ("jsonl", "both"):
                 qa_jsonl = export_qa_jsonl(
-                    db, output / f"{base}_qa.jsonl", validation_status=qa_filter
+                    db, qa_paths["jsonl"], validation_status=qa_filter, allow_unsafe=unsafe_qa
                 )
             if format in ("csv", "both"):
-                qa_csv = export_qa_csv(db, output / f"{base}_qa.csv", validation_status=qa_filter)
+                qa_csv = export_qa_csv(
+                    db, qa_paths["csv"], validation_status=qa_filter, allow_unsafe=unsafe_qa
+                )
             console.print(
                 f"[green]QA dışa aktarım tamamlandı.[/green] "
                 f"JSONL: {qa_jsonl}, CSV: {qa_csv} soru-cevap (filtre: {qa_status}). Dosya: {base}_qa.jsonl/.csv"

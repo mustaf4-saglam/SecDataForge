@@ -24,6 +24,7 @@ htmlcov/
 
 # Yerel ortam / editör
 .venv/
+.venv-*/
 venv/
 .idea/
 .vscode/

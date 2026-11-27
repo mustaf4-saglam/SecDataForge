@@ -30,6 +30,8 @@ def _insert_advisory(db, source, source_id, quality="valid", cves=None):
         cve_ids=cves,
         severity="high",
         quality_status=quality,
+        license="CC-BY-4.0",
+        license_status="allowed",
     )
     db.insert_advisory(adv)
 
@@ -78,7 +80,7 @@ def test_export_empty_writes_header_only():
 
 
 # ------------------------------------------------- AI soru-cevap (QA) dışa aktarım
-def _insert_qa(db, qa_id, record_id="github:GHSA-1", status="pending"):
+def _insert_qa(db, qa_id, record_id="github:GHSA-1", status="approved"):
     from datetime import datetime, timezone
 
     from secdataforge.schemas import QAPair
@@ -93,7 +95,7 @@ def _insert_qa(db, qa_id, record_id="github:GHSA-1", status="pending"):
             model_used="evren:deepseek-v4.1-flash",
             generated_at=datetime.now(timezone.utc),
             validation_status=status,
-            needs_human_review=True,
+            needs_human_review=status == "pending",
         )
     )
 
@@ -131,8 +133,8 @@ def test_export_qa_jsonl_writes_rows_with_source_context():
         obj = json.loads(out.read_text(encoding="utf-8").strip())
         assert obj["question"] == "Soru qa-1?"
         assert obj["model_used"] == "evren:deepseek-v4.1-flash"
-        assert obj["validation_status"] == "pending"
-        assert obj["needs_human_review"] == "true"
+        assert obj["validation_status"] == "approved"
+        assert obj["needs_human_review"] == "false"
         # Kaynak bağlamı: lisans ve CVE izlenebilir
         assert obj["source"] == "github"
         assert obj["source_id"] == "GHSA-1"
@@ -174,15 +176,16 @@ def test_export_qa_filters_by_validation_status():
         assert obj["qa_id"] == "qa-a"
 
 
-def test_export_qa_orphan_without_source_keeps_empty_context():
-    """Kaynak kaydı olmayan QA boş bağlamla çıkar (patlamaz)."""
+def test_export_qa_orphan_requires_explicit_unsafe_mode():
+    """Kaynak kaydı olmayan QA yalnız tanısal dışa aktarıma girer."""
     with tempfile.TemporaryDirectory() as td:
         out = Path(td) / "qa.jsonl"
         db = Database(Path(td) / "t.db")
         _insert_qa(db, "qa-orphan", record_id="github:YOK")
         db.close()
 
-        n = export_qa_jsonl(Database(Path(td) / "t.db"), out)
+        assert export_qa_jsonl(Database(Path(td) / "t.db"), out) == 0
+        n = export_qa_jsonl(Database(Path(td) / "t.db"), out, allow_unsafe=True)
         assert n == 1
         obj = json.loads(out.read_text(encoding="utf-8").strip())
         assert obj["source"] == ""

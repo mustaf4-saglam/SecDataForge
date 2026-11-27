@@ -81,6 +81,9 @@ class SecurityAdvisory(BaseModel):
     quality_issues: Optional[list[str]] = Field(
         default=None, description="Tespit edilen kalite sorunları."
     )
+    llm_review_required: bool = False
+    enrichment_tasks: list[str] = Field(default_factory=list)
+    enriched_at: Optional[datetime] = None
 
     def dedupe_key(self) -> str:
         """Tekrar tespiti için anahtar: CVE kimlikleri yoksa source_id kullanılır."""
@@ -120,6 +123,7 @@ class SourceRun(BaseModel):
     completed_at: Optional[datetime] = Field(default=None)
     records_fetched: int = Field(default=0)
     records_inserted: int = Field(default=0)
+    records_updated: int = Field(default=0)
     duplicates: int = Field(default=0)
     errors: int = Field(default=0)
     error_message: Optional[str] = Field(default=None)

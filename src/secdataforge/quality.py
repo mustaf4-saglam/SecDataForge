@@ -3,7 +3,55 @@
 from __future__ import annotations
 
 from .database import Database
-from .schemas import LicenseStatus, QualityReport, QualityStatus
+from .schemas import LicenseStatus, QualityReport, QualityStatus, SecurityAdvisory
+
+
+def review_advisory(db: Database, record_id: str, *, approved: bool) -> None:
+    """Yalnızca açık kullanıcı eylemiyle içerik incelemesini tamamlar."""
+    from .pipeline import Pipeline
+
+    advisory = db.get_advisory(record_id)
+    if advisory is None:
+        raise ValueError("Kayıt bulunamadı")
+    advisory.llm_review_required = False
+    advisory.quality_status = QualityStatus.pending
+    status, issues = Pipeline(db)._validate_advisory(advisory)
+    if approved and status != QualityStatus.valid:
+        raise ValueError("Kayıt onaylanamaz: " + "; ".join(issues or []))
+    db.update_advisory_enrichment(
+        record_id,
+        llm_review_required=False,
+        quality_status=QualityStatus.valid if approved else QualityStatus.rejected,
+        quality_issues=[] if approved else ["İnsan incelemesinde reddedildi"],
+    )
+
+
+def review_qa(db: Database, qa_id: str, *, approved: bool) -> None:
+    qa = db.get_qa_pair(qa_id)
+    if qa is None:
+        raise ValueError("QA bulunamadı")
+    if approved:
+        sources = [db.get_advisory(rid) for rid in qa.source_record_ids]
+        if not sources or any(
+            adv is None
+            or adv.quality_status != QualityStatus.valid
+            or adv.license_status != LicenseStatus.allowed
+            or adv.llm_review_required
+            for adv in sources
+        ):
+            raise ValueError("Önce tüm kaynak kayıtları lisans ve içerik açısından onaylanmalıdır")
+        if (
+            not qa.question.strip()
+            or not qa.answer.strip()
+            or not qa.grounding_fields
+            or any(
+                field not in SecurityAdvisory.model_fields
+                or not any(getattr(adv, field, None) for adv in sources)
+                for field in qa.grounding_fields
+            )
+        ):
+            raise ValueError("QA içeriği veya dayanak alanları geçersiz")
+    db.update_qa_review(qa_id, approved)
 
 
 def generate_quality_report(db: Database) -> QualityReport:

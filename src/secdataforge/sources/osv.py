@@ -11,6 +11,7 @@ import hashlib
 import json
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import quote
 
 from ..config import settings
 from ..schemas import LicenseStatus
@@ -31,54 +32,71 @@ class OSVConnector(BaseConnector):
         self._vuln_url = f"{config.base_url}/vulns"
 
     def fetch(self, limit: int | None = None, cursor: Any = None) -> FetchResult:
-        limit = limit or self.config.record_limit
-        # cursor: --resume ile string olarak da gelebilir
-        start = int(cursor) if cursor is not None else 0
-        errors: list[str] = []
-        records: list[dict[str, Any]] = []
-
-        # OSV list endpoint'i yoktur; yapılandırılmış kimlikler üzerinden sorgu yapılır.
-        cves = self.config.filters.get("cves") or []
-        ghsa_ids = self.config.filters.get("ghsas") or []
-        queries: list[dict[str, Any]] = []
-        for cve in cves:
-            queries.append({"cve": cve})
-        for ghsa in ghsa_ids:
-            queries.append({"ghsa": ghsa})
-
-        # Paket bazlı sorgu (opsiyonel)
-        pkg = self.config.filters.get("package")
-        version = self.config.filters.get("version")
-        ecosystem = self.config.filters.get("ecosystem")
-        if pkg:
-            queries.append(
-                {"package": {"name": pkg, "ecosystem": ecosystem or ""}, "version": version or ""}
+        limit = self.config.record_limit if limit is None else limit
+        if limit < 1:
+            raise ValueError("Kayıt limiti en az 1 olmalıdır")
+        filters = self.config.filters
+        queries: list[str | dict[str, Any]] = [
+            *(filters.get("cves") or []),
+            *(filters.get("ghsas") or []),
+        ]
+        if filters.get("package"):
+            if not filters.get("ecosystem"):
+                raise ValueError("OSV paket sorgusu için ecosystem gereklidir")
+            query = {"package": {"name": filters["package"], "ecosystem": filters["ecosystem"]}}
+            if filters.get("version"):
+                query["version"] = filters["version"]
+            queries.append(query)
+        if not queries:
+            return FetchResult(
+                "osv", [], errors=["OSV için --cve, --ghsa veya --package ile --ecosystem belirtin"]
             )
-
-        next_cursor: int | None = None
-        for idx in range(start, min(start + limit, len(queries))):
-            query = queries[idx]
-            try:
-                response = self._request_with_retry("POST", self._query_url, json=query)
-                if response.status_code != 200:
-                    errors.append(f"OSV query HTTP {response.status_code} for {query}")
-                    continue
-                payload = response.json()
-                vulns = payload.get("vulns") or []
-                for vuln in vulns:
-                    if isinstance(vuln, dict):
-                        records.append(vuln)
-                        if len(records) >= limit:
-                            break
-            except Exception as exc:
-                errors.append(f"OSV query hatası ({query}): {exc}")
-            if len(records) >= limit:
-                break
-
-        if start + limit < len(queries):
-            next_cursor = start + limit
-
-        return FetchResult(source="osv", records=records, errors=errors, next_cursor=next_cursor)
+        fingerprint = hashlib.sha256(json.dumps(queries, sort_keys=True).encode()).hexdigest()
+        state = {"query": 0, "offset": 0, "page_token": None, "filters": fingerprint}
+        if cursor is not None:
+            decoded = json.loads(str(cursor))
+            if isinstance(decoded, int):  # Eski sorgu-indeksi imleçleri
+                state["query"] = decoded
+            elif isinstance(decoded, dict) and decoded.get("filters") == fingerprint:
+                state.update(decoded)
+            else:
+                raise ValueError("OSV imleci bu filtrelerle eşleşmiyor; --resume olmadan başlayın")
+        idx, offset = state["query"], state["offset"]
+        if type(idx) is not int or type(offset) is not int or idx < 0 or offset < 0:
+            raise ValueError("Geçersiz OSV imleci")
+        if idx >= len(queries):
+            return FetchResult("osv", [])
+        query = queries[idx]
+        try:
+            if isinstance(query, str):
+                response = self._request_with_retry(
+                    "GET", f"{self._vuln_url}/{quote(query, safe='')}"
+                )
+            else:
+                body = dict(query)
+                if state["page_token"]:
+                    body["page_token"] = state["page_token"]
+                response = self._request_with_retry("POST", self._query_url, json=body)
+            if response.status_code != 200:
+                raise RuntimeError(f"OSV HTTP {response.status_code}")
+            payload = response.json()
+            vulns = [payload] if isinstance(query, str) else payload.get("vulns", [])
+            if not isinstance(vulns, list) or any(not isinstance(v, dict) for v in vulns):
+                raise ValueError("Beklenmeyen OSV yanıtı")
+            records = vulns[offset : offset + limit]
+            if offset + len(records) < len(vulns):
+                state["offset"] = offset + len(records)
+            elif isinstance(query, dict) and payload.get("next_page_token"):
+                state["page_token"] = payload["next_page_token"]
+                state["offset"] = 0
+            else:
+                state.update(query=idx + 1, offset=0, page_token=None)
+            next_cursor = (
+                json.dumps(state, sort_keys=True) if state["query"] < len(queries) else None
+            )
+            return FetchResult("osv", records, next_cursor=next_cursor)
+        except Exception as exc:
+            return FetchResult("osv", [], errors=[f"OSV sorgu hatası: {exc}"], next_cursor=cursor)
 
     def normalize(self, raw: dict[str, Any]) -> dict[str, Any]:
         aliases = raw.get("aliases") or []

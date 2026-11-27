@@ -17,7 +17,13 @@ if str(_SRC) not in sys.path:
 
 from secdataforge.config import settings
 from secdataforge.database import Database
-from secdataforge.exporters import export_csv, export_jsonl, export_qa_csv, export_qa_jsonl
+from secdataforge.exporters import (
+    export_csv,
+    export_jsonl,
+    export_qa_csv,
+    export_qa_jsonl,
+    safe_export_path,
+)
 from secdataforge.llm.factory import (
     PROVIDER_NAMES,
     ProviderConfigError,
@@ -26,7 +32,7 @@ from secdataforge.llm.factory import (
     provider_needs_terms,
 )
 from secdataforge.pipeline import format_progress_line, run_enrichment, run_pipeline
-from secdataforge.quality import generate_quality_report
+from secdataforge.quality import generate_quality_report, review_advisory, review_qa
 from secdataforge.sources.github_advisories import GitHubAdvisoriesConnector
 from secdataforge.sources.osv import OSVConnector
 
@@ -37,8 +43,8 @@ st.caption("Açık kaynak siber güvenlik veri seti üretim aracı. LLM entegras
 
 
 @st.cache_resource
-def get_db():
-    return Database(settings.db_path)
+def get_db(db_path: str):
+    return Database(db_path)
 
 
 def source_status(db):
@@ -72,8 +78,8 @@ def collect_ui(db):
     with col1:
         resume = st.checkbox(
             "--resume (son imleçten devam et)",
-            value=True,
-            help="Varsayılan: son imleçten devam eder, sadece yenileri alır",
+            value=False,
+            help="Geçmiş toplamayı sürdürür; yeni kayıt kontrolü değildir. Varsayılan en son güncellenenlerden başlar.",
         )
     with col2:
         full_history = st.checkbox(
@@ -90,6 +96,14 @@ def collect_ui(db):
         )
 
     result_placeholder = st.empty()
+    osv_filters = {}
+    if source in ("all", "osv"):
+        with st.expander("OSV sorgu filtreleri", expanded=source == "osv"):
+            ids = st.text_input("OSV CVE/GHSA kimlikleri (virgülle ayırın)")
+            osv_filters["cves"] = [s.strip() for s in ids.split(",") if s.strip()]
+            osv_filters["package"] = st.text_input("OSV paket adı")
+            osv_filters["ecosystem"] = st.text_input("OSV ekosistemi (ör. PyPI)")
+            osv_filters["version"] = st.text_input("OSV sürümü (isteğe bağlı)")
     if st.button("Toplamayı Başlat", type="primary"):
         # Seçenekler mantığı
         use_resume = resume and not full_history
@@ -99,6 +113,7 @@ def collect_ui(db):
         result_placeholder.empty()
         with st.spinner("Yeni toplama başlatılıyor..."):
             all_connectors = {"github": GitHubAdvisoriesConnector(), "osv": OSVConnector()}
+            all_connectors["osv"].config.filters = osv_filters
             connectors = all_connectors if source == "all" else {source: all_connectors[source]}
             try:
                 results = run_pipeline(
@@ -117,11 +132,14 @@ def collect_ui(db):
                     connector.close()
         st.session_state["last_results"] = results
         with result_placeholder.container():
-            st.success("Toplama tamamlandı.")
+            if not results or any(res.errors for res in results.values()):
+                st.warning("Toplama hatalarla tamamlandı; ayrıntıları kontrol edin.")
+            else:
+                st.success("Toplama tamamlandı.")
             if results:
                 for name, res in results.items():
                     st.write(
-                        f"**{name}**: durum={res.status.value}, çekilen={res.fetched}, eklenen={res.inserted}, tekrarlı={res.duplicates}, hata={res.errors}"
+                        f"**{name}**: durum={res.status.value}, çekilen={res.fetched}, eklenen={res.inserted}, güncellenen={res.updated}, tekrarlı={res.duplicates}, hata={res.errors}"
                     )
                     for msg in res.error_messages:
                         st.warning(f"{name}: {msg}")
@@ -191,6 +209,23 @@ def dataset_ui(db):
 
 def ai_review_ui(db):
     st.subheader("İnceleme Bekleyen AI Kayıtları")
+    advisories = db.list_advisories(quality_status="review", limit=50)
+    if advisories:
+        with st.expander("Kaynak içeriğini incele ve karar ver"):
+            selected = st.selectbox("Kaynak kaydı", [adv.record_id for adv in advisories])
+            adv = next(adv for adv in advisories if adv.record_id == selected)
+            st.json(adv.model_dump(mode="json"))
+            confirmed = st.checkbox(
+                "Kaynak ve üretilen metinleri inceledim", key=f"review-confirm-{selected}"
+            )
+            approve = st.button("Kaydı Onayla", disabled=not confirmed)
+            reject = st.button("Kaydı Reddet", disabled=not confirmed)
+            if approve or reject:
+                try:
+                    review_advisory(db, selected, approved=approve)
+                    st.rerun()
+                except ValueError as exc:
+                    st.error(str(exc))
     pending = db.list_qa_pairs(validation_status="pending", limit=50)
     st.write(f"Bekleyen QA sayısı: {len(pending)}")
     if pending:
@@ -205,6 +240,27 @@ def ai_review_ui(db):
             for qa in pending
         ]
         st.dataframe(rows, width="stretch", hide_index=True)
+        selected = st.selectbox("İncelenecek QA", [qa.qa_id for qa in pending])
+        qa = next(qa for qa in pending if qa.qa_id == selected)
+        with st.expander("QA kaynakları ve dayanakları", expanded=True):
+            st.json(qa.model_dump(mode="json"))
+            for rid in qa.source_record_ids:
+                adv = db.get_advisory(rid)
+                if adv:
+                    st.json(adv.model_dump(mode="json"))
+                else:
+                    st.warning(f"Kaynak bulunamadı: {rid}")
+        confirmed = st.checkbox(
+            "Soruyu, cevabı ve kaynak dayanaklarını inceledim", key=f"qa-confirm-{selected}"
+        )
+        approve = st.button("QA Onayla", disabled=not confirmed)
+        reject = st.button("QA Reddet", disabled=not confirmed)
+        if approve or reject:
+            try:
+                review_qa(db, selected, approved=approve)
+                st.rerun()
+            except ValueError as exc:
+                st.error(str(exc))
 
 
 def export_ui(db):
@@ -219,18 +275,29 @@ def export_ui(db):
         help="Tarih aralığı için ayrı dosya: secdataforge_2024_01_01_2024_12_31. Boş bırakılırsa 'secdataforge' kullanılır.",
     )
     prefix = prefix.strip() or "secdataforge"
+    try:
+        paths = {
+            ext: safe_export_path(settings.exports_dir, prefix, ext) for ext in ("jsonl", "csv")
+        }
+        qa_paths = {
+            ext: safe_export_path(settings.exports_dir, f"{prefix}_qa", ext)
+            for ext in ("jsonl", "csv")
+        }
+    except ValueError as exc:
+        st.error(str(exc))
+        return
 
     col1, col2 = st.columns(2)
     with col1:
         if st.button("JSONL hazırla"):
-            path = Path(settings.exports_dir) / f"{prefix}.jsonl"
+            path = paths["jsonl"]
             n = export_jsonl(db, path, quality_status=quality)
             st.session_state["jsonl_path"] = str(path)
             st.session_state["jsonl_count"] = n
             st.success(f"{n} kayıt hazırlandı: {path.name}")
     with col2:
         if st.button("CSV hazırla"):
-            path = Path(settings.exports_dir) / f"{prefix}.csv"
+            path = paths["csv"]
             n = export_csv(db, path, quality_status=quality)
             st.session_state["csv_path"] = str(path)
             st.session_state["csv_count"] = n
@@ -254,9 +321,14 @@ def export_ui(db):
     # --- AI soru-cevap (QA) dışa aktarımı: indirilebilir, eğitimde kullanılabilir ---
     st.markdown("#### AI Soru-Cevap (QA) Çiftleri")
     qa_status_choice = st.selectbox(
-        "QA filtresi", ["tümü", "pending", "approved", "rejected"], index=0
+        "QA filtresi", ["approved", "tümü", "pending", "rejected"], index=0
     )
     qa_filter = None if qa_status_choice == "tümü" else qa_status_choice
+    unsafe_qa = st.checkbox("Güvensiz QA dışa aktarımı: yalnız yerel inceleme için", value=False)
+    if unsafe_qa:
+        st.warning(
+            "Onaysız, lisansı belirsiz veya kaynaksız içerik dahil edilebilir. Eğitim/dağıtım için kullanmayın."
+        )
     st.caption(
         "Alanlar: soru, cevap, dayanak alanları, kullanılan model, doğrulama durumu "
         "ve kaynak bağlamı (lisans dahil). Çoklu alanlar `|` ile ayrılır."
@@ -265,15 +337,15 @@ def export_ui(db):
     qa1, qa2 = st.columns(2)
     with qa1:
         if st.button("QA JSONL hazırla"):
-            path = Path(settings.exports_dir) / "secdataforge_qa.jsonl"
-            n = export_qa_jsonl(db, path, validation_status=qa_filter)
+            path = qa_paths["jsonl"]
+            n = export_qa_jsonl(db, path, validation_status=qa_filter, allow_unsafe=unsafe_qa)
             st.session_state["qa_jsonl_path"] = str(path)
             st.session_state["qa_jsonl_count"] = n
             st.success(f"{n} soru-cevap hazırlandı.")
     with qa2:
         if st.button("QA CSV hazırla"):
-            path = Path(settings.exports_dir) / "secdataforge_qa.csv"
-            n = export_qa_csv(db, path, validation_status=qa_filter)
+            path = qa_paths["csv"]
+            n = export_qa_csv(db, path, validation_status=qa_filter, allow_unsafe=unsafe_qa)
             st.session_state["qa_csv_path"] = str(path)
             st.session_state["qa_csv_count"] = n
             st.success(f"{n} soru-cevap hazırlandı.")
@@ -282,7 +354,7 @@ def export_ui(db):
         st.download_button(
             "QA JSONL indir",
             data=Path(st.session_state["qa_jsonl_path"]).read_bytes(),
-            file_name="secdataforge_qa.jsonl",
+            file_name=Path(st.session_state["qa_jsonl_path"]).name,
             mime="application/jsonl",
             key="qa_jsonl_dl",
         )
@@ -290,7 +362,7 @@ def export_ui(db):
         st.download_button(
             "QA CSV indir",
             data=Path(st.session_state["qa_csv_path"]).read_bytes(),
-            file_name="secdataforge_qa.csv",
+            file_name=Path(st.session_state["qa_csv_path"]).name,
             mime="text/csv",
             key="qa_csv_dl",
         )
@@ -427,7 +499,8 @@ def llm_ui(db):
                 inst.close()
 
     # --- İnceleme kuyruğunu zenginleştirme (CLI ile paylaşılan fonksiyon) ---
-    st.markdown("#### İnceleme Kuyruğunu Zenginleştir")
+    st.markdown("#### Henüz Tamamlanmamış Kayıtları Zenginleştir")
+    force = st.checkbox("Tamamlanmış kayıtları da yeniden üret (ek API maliyeti)", value=False)
     limit = st.number_input(
         "İşlenecek maksimum kayıt",
         min_value=1,
@@ -484,7 +557,7 @@ def llm_ui(db):
                     inst,
                     provider_name=provider_name,
                     limit=int(limit),
-                    quality_status="review",
+                    force=force,
                     on_progress=_on_progress,
                     workers=int(workers),
                 )
@@ -507,7 +580,7 @@ def llm_ui(db):
 
 
 def main():
-    db = get_db()
+    db = get_db(str(settings.db_path))
 
     tab_sources, tab_collect, tab_quality, tab_dataset, tab_ai, tab_llm, tab_export = st.tabs(
         [

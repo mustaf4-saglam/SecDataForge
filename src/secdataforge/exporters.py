@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 from pathlib import Path
 from typing import Any
 
 from .database import Database
-from .schemas import QAPair, QualityReport, SecurityAdvisory
+from .schemas import LicenseStatus, QAPair, QualityReport, QualityStatus, SecurityAdvisory
 
 FIELDNAMES = [
     "record_id",
@@ -36,6 +37,7 @@ FIELDNAMES = [
     "raw_hash",
     "quality_status",
     "quality_issues",
+    "llm_review_required",
 ]
 
 # AI soru-cevap çiftleri (LLM eğitim/eval için); sabit alan sırası
@@ -55,7 +57,27 @@ QA_FIELDNAMES = [
     "cve_ids",
     "license",
     "license_status",
+    "source_url",
 ]
+
+
+def safe_export_path(directory: str | Path, prefix: str, extension: str) -> Path:
+    """Kullanıcı girdisini tek dosya adıyla ve izinli dizinle sınırlar."""
+    if not re.fullmatch(r"[\w-][\w.-]{0,127}", prefix) or extension not in {"jsonl", "csv"}:
+        raise ValueError("Dosya öneki 1–128 harf, rakam, nokta, tire veya alt çizgi içermelidir")
+    root = Path(directory).resolve()
+    path = root / f"{prefix}.{extension}"
+    if path.resolve().parent != root:
+        raise ValueError("Çıktı dosyası izinli dizinin dışında olamaz")
+    return path
+
+
+def _exportable(adv: SecurityAdvisory) -> bool:
+    return (
+        adv.quality_status == QualityStatus.valid
+        and adv.license_status == LicenseStatus.allowed
+        and not adv.llm_review_required
+    )
 
 
 def _advisory_row(adv: SecurityAdvisory) -> dict[str, Any]:
@@ -83,6 +105,7 @@ def _advisory_row(adv: SecurityAdvisory) -> dict[str, Any]:
         if isinstance(adv.quality_status, str)
         else str(adv.quality_status),
         "quality_issues": "|".join(adv.quality_issues or []),
+        "llm_review_required": adv.llm_review_required,
     }
 
 
@@ -100,6 +123,8 @@ def export_jsonl(
     count = 0
     with output_path.open("w", encoding="utf-8") as fh:
         for adv in advisories:
+            if quality_status == "valid" and not _exportable(adv):
+                continue
             fh.write(json.dumps(_advisory_row(adv), ensure_ascii=False, sort_keys=True))
             fh.write("\n")
             count += 1
@@ -128,6 +153,8 @@ def export_csv(
         writer = csv.DictWriter(fh, fieldnames=FIELDNAMES)
         writer.writeheader()
         for adv in advisories:
+            if quality_status == "valid" and not _exportable(adv):
+                continue
             writer.writerow(_advisory_row(adv))
             count += 1
     return count
@@ -154,6 +181,7 @@ def _qa_row(qa: QAPair, adv_index: dict[str, SecurityAdvisory]) -> dict[str, Any
         "cve_ids": "|".join(adv.cve_ids or []) if adv else "",
         "license": (adv.license or "") if adv else "",
         "license_status": adv.license_status.value if adv and adv.license_status else "",
+        "source_url": str(adv.source_url) if adv and adv.source_url else "",
     }
 
 
@@ -162,11 +190,21 @@ def _load_advisory_index(db: Database) -> dict[str, SecurityAdvisory]:
     return {adv.record_id: adv for adv in db.list_advisories(limit=None)}
 
 
+def _qa_exportable(qa: QAPair, index: dict[str, SecurityAdvisory]) -> bool:
+    return (
+        qa.validation_status == "approved"
+        and not qa.needs_human_review
+        and bool(qa.source_record_ids)
+        and all(rid in index and _exportable(index[rid]) for rid in qa.source_record_ids)
+    )
+
+
 def export_qa_jsonl(
     db: Database,
     output_path: str | Path,
-    validation_status: str | None = None,
+    validation_status: str | None = "approved",
     limit: int | None = None,
+    allow_unsafe: bool = False,
 ) -> int:
     """AI soru-cevap çiftlerini JSONL olarak yazar (LLM eğitim/eval için)."""
     output_path = Path(output_path)
@@ -176,6 +214,8 @@ def export_qa_jsonl(
     count = 0
     with output_path.open("w", encoding="utf-8") as fh:
         for qa in qa_pairs:
+            if not allow_unsafe and not _qa_exportable(qa, adv_index):
+                continue
             fh.write(json.dumps(_qa_row(qa, adv_index), ensure_ascii=False, sort_keys=True))
             fh.write("\n")
             count += 1
@@ -185,8 +225,9 @@ def export_qa_jsonl(
 def export_qa_csv(
     db: Database,
     output_path: str | Path,
-    validation_status: str | None = None,
+    validation_status: str | None = "approved",
     limit: int | None = None,
+    allow_unsafe: bool = False,
 ) -> int:
     """AI soru-cevap çiftlerini CSV olarak yazar (sabit alan sırası)."""
     output_path = Path(output_path)
@@ -198,6 +239,8 @@ def export_qa_csv(
         writer = csv.DictWriter(fh, fieldnames=QA_FIELDNAMES)
         writer.writeheader()
         for qa in qa_pairs:
+            if not allow_unsafe and not _qa_exportable(qa, adv_index):
+                continue
             writer.writerow(_qa_row(qa, adv_index))
             count += 1
     return count

@@ -23,7 +23,7 @@ import json
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any
 
 from .config import settings
@@ -59,6 +59,7 @@ class PipelineResult:
         self.source = source
         self.fetched = 0
         self.inserted = 0
+        self.updated = 0
         self.duplicates = 0
         self.errors = 0
         self.error_messages: list[str] = []
@@ -84,11 +85,18 @@ class Pipeline:
         since: str | None = None,
     ) -> PipelineResult:
         """Tek bir kaynağın tüm işlem hattını çalıştırır."""
-        limit = limit or settings.default_record_limit
+        limit = settings.default_record_limit if limit is None else limit
+        if limit < 1:
+            raise ValueError("Kayıt limiti en az 1 olmalıdır")
+        since_dt = None
+        if since:
+            since_dt = datetime.combine(
+                date.fromisoformat(since), datetime.min.time(), timezone.utc
+            )
         result = PipelineResult(source=source_name)
 
         # full_history: imleci yok say, baştan başla (resume'i devre dışı bırakır)
-        next_cursor: Any = cursor
+        next_cursor: Any = None if full_history else cursor
         use_resume = resume and not full_history
         if use_resume and next_cursor is None:
             last_run = self.db.get_latest_source_run(source_name)
@@ -101,21 +109,9 @@ class Pipeline:
             source=source_name,
             status=SourceRunStatus.running,
             started_at=_now(),
+            next_cursor=str(next_cursor) if next_cursor is not None else None,
         )
         self.db.insert_source_run(run)
-
-        # since filtresi için datetime objesi hazırla (UTC aware)
-        since_dt = None
-        if since:
-            try:
-                since_dt = datetime.fromisoformat(since)
-                if since_dt.tzinfo is None:
-                    since_dt = since_dt.replace(tzinfo=timezone.utc)
-            except ValueError:
-                result.errors += 1
-                result.error_messages.append(
-                    f"Geçersiz --since formatı (YYYY-MM-DD bekleniyor): {since}"
-                )
 
         try:
             # Mevcut zafiyet kimliklerini (cross-source dedupe için) yükle
@@ -126,6 +122,7 @@ class Pipeline:
                 if result.fetched >= limit:
                     break
                 remaining = limit - result.fetched
+                page_errors = result.errors
                 try:
                     fetch_result = connector.fetch(limit=remaining, cursor=next_cursor)
                 except Exception as exc:  # bir sayfa hata verirse hatayı kaydetmeye devam et
@@ -154,11 +151,24 @@ class Pipeline:
                         result.error_messages.append(f"kayıt işleme hatası: {exc}")
                         self._log_error(source_name, "process", None, str(exc))
 
-                next_cursor = fetch_result.next_cursor
-                if not fetch_result.records or next_cursor is None:
+                # Hatalı sayfayı atlama; sonraki --resume aynı sayfayı yeniden dener.
+                if result.errors > page_errors:
                     break
+                previous_cursor = next_cursor
+                next_cursor = fetch_result.next_cursor
+                if next_cursor is None:
+                    break
+                if next_cursor == previous_cursor:
+                    raise RuntimeError("Kaynak aynı sayfa imlecini tekrar döndürdü")
+                # Uzun toplamalarda süreç kesilirse son başarılı sayfadan devam et.
+                run.next_cursor = str(next_cursor)
+                run.records_fetched = result.fetched
+                run.records_inserted = result.inserted
+                run.records_updated = result.updated
+                run.duplicates = result.duplicates
+                self.db.insert_source_run(run)
 
-            if result.errors > 0 and result.inserted == 0:
+            if result.errors > 0 and result.inserted + result.updated == 0:
                 result.status = SourceRunStatus.failed
             elif result.errors > 0:
                 result.status = SourceRunStatus.partial
@@ -175,6 +185,7 @@ class Pipeline:
             run.status = result.status
             run.records_fetched = result.fetched
             run.records_inserted = result.inserted
+            run.records_updated = result.updated
             run.duplicates = result.duplicates
             run.errors = result.errors
             run.error_message = "; ".join(result.error_messages) if result.error_messages else None
@@ -233,12 +244,30 @@ class Pipeline:
 
         # --since filtresi: published_at since_dt'den eskiyse atla
         if since_dt is not None and advisory.published_at is not None:
-            if advisory.published_at < since_dt:
+            published_at = advisory.published_at
+            if published_at.tzinfo is None:
+                published_at = published_at.replace(tzinfo=timezone.utc)
+            if published_at < since_dt:
                 result.duplicates += 1  # sayım ama eklenmez
                 return
 
         # 5. Tekrar ayıklama (aynı kaynak + cross-source CVE)
         dkey = advisory.dedupe_key()
+        existing = self.db.get_advisory_by_source_id(advisory.source, advisory.source_id)
+        if existing is not None:
+            if existing.raw_hash == advisory.raw_hash:
+                result.duplicates += 1
+                return
+            advisory.record_id = existing.record_id
+            # Reddedilmiş kayıtlar tekrar toplamayla otomatik onaylanmaz.
+            if existing.quality_status == QualityStatus.rejected:
+                advisory.quality_status = QualityStatus.rejected
+            advisory.quality_status, advisory.quality_issues = self._validate_advisory(advisory)
+            self.db.update_source_advisory(advisory)
+            result.updated += 1
+            seen_keys.add(dkey)
+            seen_cves.update(advisory.cve_ids or [])
+            return
         if dkey in seen_keys:
             result.duplicates += 1
             return
@@ -292,9 +321,15 @@ class Pipeline:
             advisory.license_status = status
         return changed
 
-    def _validate_advisory(self, advisory: SecurityAdvisory) -> tuple[QualityStatus, list[str]]:
+    def _validate_advisory(
+        self, advisory: SecurityAdvisory
+    ) -> tuple[QualityStatus, list[str] | None]:
         """Eksik alan, tür, tarih ve tutarlılık kontrolleri."""
         issues: list[str] = []
+        if advisory.quality_status == QualityStatus.rejected:
+            return QualityStatus.rejected, advisory.quality_issues
+        if advisory.llm_review_required:
+            issues.append("LLM çıktısı için insan incelemesi gerekli")
 
         if not advisory.record_id:
             issues.append("record_id eksik")
@@ -342,7 +377,7 @@ class Pipeline:
 
     def _load_seen_cves(self) -> set[str]:
         seen: set[str] = set()
-        advisories = self.db.list_advisories(limit=10000)
+        advisories = self.db.list_advisories()
         for adv in advisories:
             for cve in adv.cve_ids or []:
                 seen.add(cve)
@@ -382,6 +417,7 @@ class Pipeline:
         except Exception as exc:
             self.llm_errors.append(f"önlem önerisi başarısız: {exc}")
         advisory.quality_status = QualityStatus.review  # LLM çıktısı her zaman incelemeye gider
+        advisory.llm_review_required = True
         return advisory
 
     def generate_qa(self, advisory: SecurityAdvisory, model_used: str = "offline") -> Any | None:
@@ -425,32 +461,56 @@ def run_pipeline(
 
 
 def _llm_calls_in_parallel(
-    llm: Any, advisory: SecurityAdvisory, model_label: str
-) -> tuple[Any, Any, Any, list[str]]:
+    llm: Any,
+    advisory: SecurityAdvisory,
+    model_label: str,
+    tasks: set[str] | None = None,
+    workers: int = 3,
+) -> tuple[Any, Any, Any, list[str], set[str]]:
     """Çeviri/önlem/QA çağrılarını EŞZAMANLI çalıştırır.
 
     Her kayıt 3 ayrı LLM çağrısı yapar (çeviri, önlem, QA). Bunlar birbirine
     bağımlı olmadığından paralel çalıştırılarak kayıt süresi ~3 kat kısalır.
-    Dönen: (çeviri, önlem, qa, hatalar). Hatalar sessizce yutulmaz.
+    Dönen: (çeviri, önlem, qa, hatalar, tamamlanan_görevler).
+    Hatalar sessizce yutulmaz; tamamlanan görevler tekrar çağrılmaz.
     """
     errors: list[str] = []
+    completed: set[str] = set()
     text = advisory.description_original or advisory.title or ""
 
     def _call(fn, err_label):
         try:
-            return fn()
+            value = fn()
+            return value, True
         except Exception as exc:
             errors.append(f"{err_label} başarısız: {exc}")
-            return None
+            return None, False
 
-    with ThreadPoolExecutor(max_workers=3) as ex:
-        f_tr = ex.submit(_call, lambda: llm.translate_to_tr(text), "çeviri")
-        f_rem = ex.submit(_call, lambda: llm.suggest_remediation(advisory), "önlem önerisi")
-        f_qa = ex.submit(_call, lambda: llm.generate_qa(advisory, model_label), "QA üretimi")
-        tr = f_tr.result()
-        rem = f_rem.result()
-        qa = f_qa.result()
-    return tr, rem, qa, errors
+    calls = {
+        "translation": (lambda: llm.translate_to_tr(text), "çeviri"),
+        "remediation": (lambda: llm.suggest_remediation(advisory), "önlem önerisi"),
+        "qa": (lambda: llm.generate_qa(advisory, model_label), "QA üretimi"),
+    }
+    results = {}
+    pending = set(calls) if tasks is None else tasks
+    with ThreadPoolExecutor(max_workers=min(workers, 3)) as ex:
+        futures = {
+            task: ex.submit(_call, fn, label)
+            for task, (fn, label) in calls.items()
+            if task in pending
+        }
+        for task, future in futures.items():
+            value, success = future.result()
+            results[task] = value
+            if success:
+                completed.add(task)
+    return (
+        results.get("translation"),
+        results.get("remediation"),
+        results.get("qa"),
+        errors,
+        completed,
+    )
 
 
 def format_progress_line(info: dict[str, Any]) -> str:
@@ -483,11 +543,12 @@ def run_enrichment(
     *,
     provider_name: str,
     limit: int = 50,
-    quality_status: str = "review",
+    quality_status: str | None = None,
     on_progress: Any = None,
     workers: int = 3,
+    force: bool = False,
 ) -> dict[str, int]:
-    """İnceleme kuyruğundaki kayıtları LLM ile zenginleştirir.
+    """Reddedilmemiş, tamamlanmamış kayıtları LLM ile zenginleştirir.
 
     CLI ``enrich`` komutu ile Streamlit paneli AYNI fonksiyonu kullanır
     (panel CLI'yi taklit etmez, paylaşılan iş mantığını çağırır).
@@ -507,9 +568,10 @@ def run_enrichment(
     """
     pipeline = Pipeline(db)
     pipeline.attach_llm(llm)
-    advisories = db.list_advisories(quality_status=quality_status, limit=limit)
+    if limit < 1 or workers < 1:
+        raise ValueError("limit ve workers en az 1 olmalıdır")
+    advisories = db.list_enrichment_candidates(limit, quality_status, force)
     model_label = f"{provider_name}:{llm.model or '-'}"
-    parallel = workers > 1
     enriched = 0
     qa_count = 0
     total = len(advisories)
@@ -517,17 +579,22 @@ def run_enrichment(
         started = time.perf_counter()
         pipeline.llm_errors.clear()
         before_tr = adv.description_tr
-        if parallel:
-            # 3 çağrı eşzamanlı; sonuçlar tek tek uygulanır (DB yazımları seri)
-            tr, rem, qa, errs = _llm_calls_in_parallel(llm, adv, model_label)
-            if tr:
-                adv.description_tr = tr
-            if rem:
-                adv.remediation_tr = rem
-            adv.quality_status = QualityStatus.review
-            pipeline.llm_errors.extend(errs)
-        else:
-            pipeline.enrich_with_llm(adv)
+        before_rem = adv.remediation_tr
+        done = set() if force else set(adv.enrichment_tasks)
+        qa_already_done = "qa" in done
+        tr, rem, qa, errs, completed = _llm_calls_in_parallel(
+            llm, adv, model_label, {"translation", "remediation", "qa"} - done, workers
+        )
+        done.update(completed)
+        if tr:
+            adv.description_tr = tr
+        if rem:
+            adv.remediation_tr = rem
+        if tr or rem or qa is not None:
+            adv.llm_review_required = True
+        adv.quality_status, adv.quality_issues = pipeline._validate_advisory(adv)
+        pipeline.llm_errors.extend(errs)
+        qa_saved = qa is not None and db.insert_qa_pair(qa)
         # Üretilen Türkçe metinleri kalıcı hale getir
         db.update_advisory_enrichment(
             adv.record_id,
@@ -535,14 +602,15 @@ def run_enrichment(
             remediation_tr=adv.remediation_tr,
             quality_status=adv.quality_status,
             quality_issues=adv.quality_issues,
+            llm_review_required=adv.llm_review_required,
+            enrichment_tasks=sorted(done),
+            enriched_at=_now() if done == {"translation", "remediation", "qa"} else None,
         )
-        # Kaynakla desteklenen soru-cevap örneğini üret ve sakla
-        if not parallel:
-            qa = pipeline.generate_qa(adv, model_used=model_label)
-        qa_saved = qa is not None and db.insert_qa_pair(qa)
+        for message in errs:
+            pipeline._log_error(adv.source, "enrich", adv.record_id, message)
         if qa_saved:
             qa_count += 1
-        if adv.description_tr != before_tr or adv.remediation_tr:
+        if adv.description_tr != before_tr or adv.remediation_tr != before_rem:
             enriched += 1
 
         if on_progress is not None:
@@ -550,6 +618,8 @@ def run_enrichment(
             had_translation_before = bool(before_tr)
             if qa_saved:
                 qa_note = "kaynakla desteklendi, incelemede"
+            elif qa_already_done:
+                qa_note = "önceki denemede tamamlandı — API tekrar çağrılmadı"
             elif qa is None and pipeline.llm_errors:
                 qa_note = "hata — yukarıdaki HATA satırına bakın"
             elif qa is None:

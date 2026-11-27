@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+import pytest
+
 from secdataforge.llm.base import BaseLLMProvider
 from secdataforge.schemas import QAPair, SecurityAdvisory
 
@@ -101,10 +103,11 @@ def test_translate_falls_back_to_single_string_value():
     assert provider.translate_to_tr("Some text") == "Model kendi anahtarını üretti"
 
 
-def test_translate_ambiguous_response_returns_empty():
-    """Birden fazla metin adayı varsa güvenli tarafta kalınır (boş döner)."""
+def test_translate_ambiguous_response_raises():
+    """Geçersiz JSON içeriği hata olarak görünür olmalıdır."""
     provider = _FakeProvider([{"a": "bir", "b": "iki"}])
-    assert provider.translate_to_tr("Some text") == ""
+    with pytest.raises(ValueError, match="translation"):
+        provider.translate_to_tr("Some text")
 
 
 def test_remediation_and_summary_keys():

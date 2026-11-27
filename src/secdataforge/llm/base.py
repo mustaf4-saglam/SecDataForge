@@ -26,7 +26,7 @@ def _pick_text(data: dict[str, Any], key: str) -> str:
 
     Bazı modeller JSON'u farklı anahtarla döndürebilir; bu durumda tek bir
     metin değeri varsa onu kullanırız. Birden fazla aday varsa güvenli tarafta
-    kalınır ve boş döner (insan incelemesi gerekir).
+    kalınır ve açıklayıcı hata üretilir.
     """
     value = data.get(key)
     if isinstance(value, str) and value.strip():
@@ -34,7 +34,7 @@ def _pick_text(data: dict[str, Any], key: str) -> str:
     strings = [v.strip() for v in data.values() if isinstance(v, str) and v and v.strip()]
     if len(strings) == 1:
         return strings[0]
-    return ""
+    raise ValueError(f"LLM yanıtında geçerli '{key}' metni yok")
 
 
 class QAGenerationOutput:
@@ -91,11 +91,8 @@ class BaseLLMProvider(ABC):
             'Çıktı şu JSON formatında olmalı: {"translation": "<Türkçe çeviri>"}'
         )
         user = f"Metin:\n{text}"
-        try:
-            data = self._chat_json(system, user)
-            return _pick_text(data, "translation")
-        except Exception:
-            return ""
+        data = self._chat_json(system, user)
+        return _pick_text(data, "translation")
 
     def summarize(self, text: str) -> str:
         """Kaynaktaki bilgileri koruyarak anlaşılır bir özet üretir."""
@@ -108,11 +105,8 @@ class BaseLLMProvider(ABC):
             'Çıktı şu JSON formatında olmalı: {"summary": "<Türkçe özet>"}'
         )
         user = f"Metin:\n{text}"
-        try:
-            data = self._chat_json(system, user)
-            return _pick_text(data, "summary")
-        except Exception:
-            return ""
+        data = self._chat_json(system, user)
+        return _pick_text(data, "summary")
 
     def generate_qa(self, advisory: SecurityAdvisory, model_used: str) -> QAPair | None:
         """Kaynakla desteklenen soru-cevap çifti üretir.
@@ -140,25 +134,44 @@ class BaseLLMProvider(ABC):
             f"Etkilenen paketler: {advisory.affected_packages or []}\n"
             f"Önem: {advisory.severity or ''}\n"
         )
-        try:
-            data = self._chat_json(system, user)
-            if not data.get("supported", False):
-                return None
-            question = str(data.get("question", ""))
-            qa = QAPair(
-                qa_id=f"qa:{advisory.record_id}:{_stable_id(advisory.record_id, question)}",
-                question=question,
-                answer=str(data.get("answer", "")),
-                source_record_ids=[advisory.record_id],
-                grounding_fields=list(data.get("grounding_fields") or []),
-                model_used=model_used,
-                generated_at=datetime.now(timezone.utc),
-                validation_status="pending",
-                needs_human_review=True,
-            )
-            return qa
-        except Exception:
+        data = self._chat_json(system, user)
+        if type(data.get("supported")) is not bool:
+            raise ValueError("LLM supported alanı true/false olmalıdır")
+        if not data["supported"]:
             return None
+        question = data.get("question")
+        answer = data.get("answer")
+        fields = data.get("grounding_fields")
+        allowed = {"title", "description_original", "cve_ids", "affected_packages", "severity"}
+        if (
+            not isinstance(question, str)
+            or not question.strip()
+            or not isinstance(answer, str)
+            or not answer.strip()
+        ):
+            raise ValueError("LLM soru ve cevap alanları boş olmayan metin olmalıdır")
+        if (
+            not isinstance(fields, list)
+            or not fields
+            or any(
+                not isinstance(field, str)
+                or field not in allowed
+                or not getattr(advisory, field, None)
+                for field in fields
+            )
+        ):
+            raise ValueError("LLM dayanak alanları mevcut kaynak alanlarından seçilmelidir")
+        return QAPair(
+            qa_id=f"qa:{advisory.record_id}:{_stable_id(advisory.record_id, advisory.raw_hash or '', question)}",
+            question=question.strip(),
+            answer=answer.strip(),
+            source_record_ids=[advisory.record_id],
+            grounding_fields=fields,
+            model_used=model_used,
+            generated_at=datetime.now(timezone.utc),
+            validation_status="pending",
+            needs_human_review=True,
+        )
 
     def suggest_remediation(self, advisory: SecurityAdvisory) -> str:
         """Önlem önerisini yalnızca kaynak bilgilerinden türetir."""
@@ -171,11 +184,8 @@ class BaseLLMProvider(ABC):
             'Çıktı şu JSON formatında olmalı: {"remediation": "<Türkçe önlem>"}'
         )
         user = f"Başlık: {advisory.title or ''}\nAçıklama: {advisory.description_original or ''}"
-        try:
-            data = self._chat_json(system, user)
-            return _pick_text(data, "remediation")
-        except Exception:
-            return ""
+        data = self._chat_json(system, user)
+        return _pick_text(data, "remediation")
 
     def classify(self, advisory: SecurityAdvisory) -> ClassificationOutput | None:
         """Kayıtı tanımlı kategori ve etiketlere ayırır."""
@@ -186,11 +196,8 @@ class BaseLLMProvider(ABC):
             'bir kategori ve etiketlere ayır. Çıktı JSON: {"category":..., "tags":[...]}'
         )
         user = f"Başlık: {advisory.title or ''}\nAçıklama: {advisory.description_original or ''}"
-        try:
-            data = self._chat_json(system, user)
-            return ClassificationOutput(
-                category=str(data.get("category", "genel")),
-                tags=list(data.get("tags") or []),
-            )
-        except Exception:
-            return None
+        data = self._chat_json(system, user)
+        return ClassificationOutput(
+            category=str(data.get("category", "genel")),
+            tags=list(data.get("tags") or []),
+        )
